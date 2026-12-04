@@ -63,6 +63,8 @@ import org.apache.seatunnel.engine.server.diagnostic.PendingDiagnosticsCollector
 import org.apache.seatunnel.engine.server.diagnostic.PendingJobDiagnostic;
 import org.apache.seatunnel.engine.server.diagnostic.PendingJobsResponse;
 import org.apache.seatunnel.engine.server.diagnostic.PendingQueueSummary;
+import org.apache.seatunnel.engine.server.diagnostic.WorkerGroupDiagnosticsCollector;
+import org.apache.seatunnel.engine.server.diagnostic.WorkerGroupSnapshot;
 import org.apache.seatunnel.engine.server.event.JobEventHttpReportHandler;
 import org.apache.seatunnel.engine.server.event.JobEventLocalFileHandler;
 import org.apache.seatunnel.engine.server.event.JobEventProcessor;
@@ -79,6 +81,9 @@ import org.apache.seatunnel.engine.server.metrics.JobMetricsUtil;
 import org.apache.seatunnel.engine.server.resourcemanager.NoEnoughResourceException;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManagerFactory;
+import org.apache.seatunnel.engine.server.resourcemanager.group.WorkerGroupChange;
+import org.apache.seatunnel.engine.server.resourcemanager.group.WorkerGroupConflictException;
+import org.apache.seatunnel.engine.server.resourcemanager.group.WorkerGroupManager;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 import org.apache.seatunnel.engine.server.service.jar.ConnectorPackageService;
 import org.apache.seatunnel.engine.server.task.operation.CleanTaskGroupContextOperation;
@@ -1417,6 +1422,66 @@ public class CoordinatorService {
         return resourceManager;
     }
 
+    /**
+     * Applies one change to the worker groups of the cluster: it creates, replaces or deletes one
+     * group, or adds one worker to a group or removes it.
+     *
+     * <p>The work runs on the coordinator's executor instead of the calling thread, because it
+     * writes to the cluster state and may wait for job submissions that hold the definition.
+     *
+     * @param change the change to apply
+     * @return the worker groups after the change; it fails with {@link IllegalArgumentException}
+     *     for a malformed change, with {@code WorkerGroupNotFoundException} for a group or a member
+     *     that does not exist, and with {@link WorkerGroupConflictException} for an outdated
+     *     version or the deletion of a group that jobs still use
+     */
+    public PassiveCompletableFuture<WorkerGroupSnapshot> updateWorkerGroups(
+            WorkerGroupChange change) {
+        return new PassiveCompletableFuture<>(
+                CompletableFuture.supplyAsync(
+                        () -> {
+                            ResourceManager manager = getResourceManager();
+                            manager.getWorkerGroupManager()
+                                    .update(change, this::jobIdsByWorkerGroup);
+                            return WorkerGroupDiagnosticsCollector.collectWorkerGroupSnapshot(
+                                    manager);
+                        },
+                        executorService));
+    }
+
+    /**
+     * Returns the ids of the running and pending jobs of each worker group that is in use.
+     *
+     * <p>It is only asked when a change deletes a group. The jobs of the previous master are
+     * registered by the restore, so until the restore is done the answer would be incomplete and
+     * the deletion is refused instead. A change that deletes nothing is not held up by this.
+     *
+     * @throws WorkerGroupConflictException while the jobs of the previous master are being restored
+     */
+    private Map<String, List<Long>> jobIdsByWorkerGroup() {
+        if (!restoreAllJobFromMasterNodeSwitchFuture.isDone()) {
+            throw new WorkerGroupConflictException(
+                    "The master is still restoring the jobs of the previous master, so it is not "
+                            + "known yet which worker groups are in use. Repeat the deletion "
+                            + "later.");
+        }
+        Map<Long, JobMaster> jobMasters = new HashMap<>(runningJobMasterMap);
+        pendingJobQueue
+                .getJobIdMap()
+                .forEach(
+                        (jobId, pendingJobInfo) ->
+                                jobMasters.putIfAbsent(jobId, pendingJobInfo.getJobMaster()));
+        Map<String, List<Long>> jobIdsByGroup = new HashMap<>();
+        jobMasters.forEach(
+                (jobId, jobMaster) ->
+                        jobIdsByGroup
+                                .computeIfAbsent(
+                                        jobMaster.getWorkerGroup(), group -> new ArrayList<>())
+                                .add(jobId));
+        jobIdsByGroup.values().forEach(Collections::sort);
+        return jobIdsByGroup;
+    }
+
     /** call by client to submit job */
     public PassiveCompletableFuture<Void> submitJob(
             long jobId, Data jobImmutableInformation, boolean isStartWithSavePoint) {
@@ -1462,39 +1527,56 @@ public class CoordinatorService {
                             }
                         }
 
-                        jobMaster =
-                                new JobMaster(
-                                        jobId,
-                                        jobImmutableInformation,
-                                        this.nodeEngine,
-                                        mdcExecutorService,
-                                        getResourceManager(),
-                                        getJobHistoryService(),
-                                        runningJobStateIMap,
-                                        runningJobStateTimestampsIMap,
-                                        ownedSlotProfilesIMap,
-                                        runningJobInfoIMap,
-                                        engineConfig,
-                                        seaTunnelServer);
-                        if (!isStartWithSavePoint
-                                && getJobHistoryService().getJobMetrics(jobId)
-                                        != JobMetrics.empty()) {
-                            throw new JobException(
-                                    String.format(
-                                            "The job id %s has already been submitted and is not starting with a savepoint.",
-                                            jobId));
+                        WorkerGroupManager workerGroupManager =
+                                getResourceManager().getWorkerGroupManager();
+                        // The definition is held from the check until the job is registered. An
+                        // update that deletes the job's group then runs either before the check,
+                        // which rejects the job, or after the registration, which rejects the
+                        // deletion.
+                        try (WorkerGroupManager.DefinitionHold ignored =
+                                workerGroupManager.holdDefinition()) {
+                            // Reject a job whose worker group cannot be used before it is
+                            // registered.
+                            workerGroupManager.checkJobWorkerGroup(
+                                    submittedJobImmutableInformation
+                                            .getJobConfig()
+                                            .getEnvOptions());
+
+                            jobMaster =
+                                    new JobMaster(
+                                            jobId,
+                                            jobImmutableInformation,
+                                            this.nodeEngine,
+                                            mdcExecutorService,
+                                            getResourceManager(),
+                                            getJobHistoryService(),
+                                            runningJobStateIMap,
+                                            runningJobStateTimestampsIMap,
+                                            ownedSlotProfilesIMap,
+                                            runningJobInfoIMap,
+                                            engineConfig,
+                                            seaTunnelServer);
+                            if (!isStartWithSavePoint
+                                    && getJobHistoryService().getJobMetrics(jobId)
+                                            != JobMetrics.empty()) {
+                                throw new JobException(
+                                        String.format(
+                                                "The job id %s has already been submitted and is not starting with a savepoint.",
+                                                jobId));
+                            }
+                            long initializationTimestamp = System.currentTimeMillis();
+                            submittedJobInfo =
+                                    new JobInfo(initializationTimestamp, jobImmutableInformation);
+                            runningJobInfoIMap.put(jobId, submittedJobInfo);
+                            jobMaster.init(initializationTimestamp, false);
+                            // Initialize the JobMaster and add it to the pendingJobQueue, ensuring
+                            // that
+                            // calling the getJobMaster method does not return NULL when the
+                            // jobSubmitFuture is still running.
+                            PendingJobInfo pendingJobInfo =
+                                    new PendingJobInfo(PendingSourceState.SUBMIT, jobMaster);
+                            pendingJobQueue.put(pendingJobInfo);
                         }
-                        long initializationTimestamp = System.currentTimeMillis();
-                        submittedJobInfo =
-                                new JobInfo(initializationTimestamp, jobImmutableInformation);
-                        runningJobInfoIMap.put(jobId, submittedJobInfo);
-                        jobMaster.init(initializationTimestamp, false);
-                        // Initialize the JobMaster and add it to the pendingJobQueue, ensuring that
-                        // calling the getJobMaster method does not return NULL when the
-                        // jobSubmitFuture is still running.
-                        PendingJobInfo pendingJobInfo =
-                                new PendingJobInfo(PendingSourceState.SUBMIT, jobMaster);
-                        pendingJobQueue.put(pendingJobInfo);
                         // We specify that when init is complete, the submitJob is complete.
                         jobSubmitFuture.complete(null);
                     } catch (Throwable e) {

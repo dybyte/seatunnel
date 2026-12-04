@@ -86,3 +86,125 @@ sink {
 
     for more information, please refer to [Update the tags of running node](rest-api-v2.md)
 
+
+## Worker Groups
+
+A tag is attached to each worker separately. A worker group is a named list of workers that the master owns: a job names one group and only runs on the workers in it, and the groups can be viewed and changed in one place while the cluster is running.
+
+Worker groups are disabled by default. While they are disabled, jobs are scheduled exactly as described above.
+
+### Configuration
+
+1. Give each worker a stable name in its `seatunnel.yaml`
+
+    ```yaml
+    seatunnel:
+      engine:
+        worker-name: worker-a
+    ```
+
+    A name may only contain letters, digits, `-`, `_` and `.`, and must be 1 to 63 characters long. A worker without `worker-name` is identified by its address in the form `host:port`, for example `10.0.0.8:5802`. The name is sent to the master together with the worker tags.
+
+    All workers can share one `seatunnel.yaml` when the name is taken from a JVM system property, for example `worker-name: ${seatunnel.worker.name}` together with `-Dseatunnel.worker.name=worker-a`. A node that reads this line without the property being set fails to start, so set the property on every node that uses the file.
+
+2. Enable worker groups in `seatunnel.yaml` of the master
+
+    ```yaml
+    seatunnel:
+      engine:
+        worker-group:
+          enabled: true
+    ```
+
+    | Option                 | Default | Description                                                                         |
+    |------------------------|---------|-------------------------------------------------------------------------------------|
+    | `worker-group.enabled` | `false` | Whether worker groups are used for scheduling.                                      |
+    | `worker-name`          | none    | The stable name of this worker. It is configured on the worker, not on the master.  |
+
+    Set the switch on every node that can become the master: every node in hybrid cluster mode, and the master nodes in separated cluster mode. The groups themselves are not configured in a file.
+
+3. Define the groups through the REST API
+
+    A cluster on which nothing has been defined has only the built-in `default` group. Each request changes one group or one worker, and the groups it does not name stay as they are.
+
+    ```shell
+    # Create group A and group B with their workers
+    curl -X POST http://localhost:8080/worker-groups/A -H 'Content-Type: application/json' -d '["worker-a", "worker-b"]'
+    curl -X POST http://localhost:8080/worker-groups/B -H 'Content-Type: application/json' -d '["worker-b", "worker-c"]'
+
+    # Keep worker-c for group B: remove it from the built-in default group
+    curl -X DELETE http://localhost:8080/worker-groups/default/workers/worker-c
+    ```
+
+    Later changes are made in the same way:
+
+    ```shell
+    # Add one worker to group A, and remove it again
+    curl -X POST http://localhost:8080/worker-groups/A/workers/worker-d
+    curl -X DELETE http://localhost:8080/worker-groups/A/workers/worker-d
+
+    # Replace all members of group A, or delete the group
+    curl -X POST http://localhost:8080/worker-groups/A -H 'Content-Type: application/json' -d '["worker-a"]'
+    curl -X DELETE http://localhost:8080/worker-groups/A
+    ```
+
+    - A worker can belong to several groups. A group name follows the same rule as a worker name.
+    - `default` is the built-in group. A worker can be removed from it and put back, but the group itself cannot be created, replaced or deleted.
+    - A worker that has not registered yet can be added. It is used as soon as a worker with that name registers.
+    - Every request returns the worker groups after the change. For more information, please refer to [REST API V2](rest-api-v2.md).
+
+4. Name the group in your job config
+
+    ```hocon
+    env {
+      parallelism = 1
+      job.mode = "BATCH"
+      worker_group = "A"
+    }
+    ```
+
+### How workers are chosen
+
+- A job that does not set `worker_group` uses the built-in `default` group.
+- Every registered worker is a member of `default` until it is removed from it. Adding a worker to another group does not remove it from `default`. In the example above `worker-c` is dedicated to group `B`, while `worker-b` is used by `A`, `B` and `default`.
+- A worker is a candidate for a job only if it is a member of the job's group, is registered on the master, and matches the job's `tag_filter`. `tag_filter` keeps its meaning and can be combined with `worker_group`.
+- A group only narrows the candidates. Slots are still counted and granted by each worker, so the capacity of a worker that is shared by several groups is never counted twice, and a group does not reserve capacity.
+- When no candidate worker or free slot exists, the job follows `job-schedule-strategy` as before: it fails with `REJECT` and waits with `WAIT`.
+- A job that names a group which is not defined is rejected when it is submitted. While worker groups are disabled, a job that names a group other than `default` is rejected as well.
+- Worker names must be unique. If two registered workers report the same name, only the one that joined the cluster first is scheduled until it leaves.
+
+### Change the groups while the cluster is running
+
+A change needs no restart. It is applied as follows:
+
+- Membership is read when a job requests slots. A change is used by every slot request that comes after it, including the requests of a job that was submitted earlier and is still waiting.
+- A job that already runs on a worker keeps running there when the worker is no longer in its group. Slots that the job requests later, for example after a pipeline restart, come from the current members. To move such a job, stop it with a savepoint and start it again.
+- A job that has received its slots but has not deployed its tasks yet is checked once more right before deployment. If a worker left the group in between, the job returns the slots and requests them again from the current members.
+- Changes are applied one after another, so two administrators who change different groups or workers at the same time both succeed. To make a change depend on what you read, add `?version=` with the `version` returned by `GET /worker-groups`: the change is then rejected if the groups were changed in between.
+- A change that takes two requests, such as moving a worker from one group to another, is not atomic. Between the two requests the worker is in both groups or in neither, depending on the order you choose.
+- A group that running or pending jobs use cannot be deleted. Its members can still be changed.
+
+### Where the definition is kept
+
+The definition is kept in the cluster state of the master nodes, next to the job state, so it is as durable as the jobs that name the groups:
+
+| Event                                              | Worker groups afterwards                                                                 |
+|----------------------------------------------------|------------------------------------------------------------------------------------------|
+| A cluster starts for the first time                | None. Every worker is in `default` until the groups are defined through the REST API.     |
+| A worker restarts                                  | Unchanged. The worker is a member again under its name.                                  |
+| The active master fails and another one takes over | Unchanged. This needs at least two master nodes, as for the job state.                    |
+| All nodes are stopped, IMap persistence is enabled | Restored from the IMap persistence storage together with the job state.                  |
+| All nodes are stopped, IMap persistence is off     | Lost together with the job state. Define the groups again before you resubmit the jobs.  |
+
+For IMap persistence, please refer to [Separated Cluster Deployment](separated-cluster-deployment.md) or [Hybrid Cluster Deployment](hybrid-cluster-deployment.md). On a cluster with a single master node, a restart of that node is the same as stopping all nodes.
+
+Until the groups are defined again, every worker is in `default` again, so a job that names no group can be placed on a worker that used to be dedicated to a group.
+
+### View the worker groups
+
+`GET /worker-groups` returns the version of the worker groups, the groups, their members and whether each member is registered. `GET /resource/workers` shows the name and the groups of each worker, and `GET /pending-jobs` shows the group of a waiting job and why it has no candidate worker. For more information, please refer to [REST API V2](rest-api-v2.md).
+
+### Compatibility
+
+- A server that does not support worker groups ignores `worker_group`. The SeaTunnel client therefore asks the cluster before it submits a job that names a group, and refuses to submit the job if the cluster does not support worker groups. A job submitted through the REST API of such a server is not protected by this check.
+- The worker name is carried in the reserved tag `seatunnel.worker.name`. Updating the tags of a running node keeps the name, and the name cannot be changed through that API.
